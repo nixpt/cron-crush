@@ -1,0 +1,471 @@
+// cron.crush — 5-field cron expressions on top of kaal.crush.
+//
+//   ┌─ minute        0-59
+//   │ ┌─ hour        0-23
+//   │ │ ┌─ day of month  1-31
+//   │ │ │ ┌─ month       1-12 (JAN..DEC)
+//   │ │ │ │ ┌─ day of week 0-7 (SUN..SAT; 0 and 7 are Sunday)
+//   0 9 * * 1-5
+//
+// Each field accepts `*`, a number, a name, a range `a-b`, a list `a,b,c`, and
+// a step on any of those: `*/15`, `1-5/2`, and `5/10` (Vixie's "5 through the
+// maximum, every 10"). Macros `@hourly @daily @midnight @weekly @monthly
+// @yearly @annually` expand to their expressions.
+//
+// The day rule follows Vixie cron: when both day-of-month and day-of-week are
+// restricted, a day matches if **either** does (`0 0 13 * 5` = the 13th or any
+// Friday). When one of them is `*`, only the other is consulted.
+//
+// Representation. A parsed expression is a **map**, because a Crush struct
+// field cannot hold an array:
+//
+//   "ok": Bool            valid expression?
+//   "error": String       why not (empty when ok)
+//   "text": String        the expression as given ("@daily" stays "@daily")
+//   "minutes", "hours", "days", "months", "weekdays": [Int]  sorted, unique
+//   "dom_any", "dow_any": Bool   the field was exactly `*`
+//
+// Instants are Int epoch milliseconds, as in kaal.crush, and everything here is
+// UTC: cron has no time-zone concept, and neither does this module. A DST-aware
+// job runner belongs in the embedder, on top of kaal's zone-aware pieces.
+//
+// No nulls: `cron_parse` always returns a complete map, and `cron_is_valid`
+// tells you which kind it is. `cron_next` returns `{ ok, value }`.
+//
+// No capability is used. `kaal.crush` must be importable: pass its directory to
+// `-L`, or depend on the package from `capsule.toml`.
+
+import kaal
+
+// ---------------------------------------------------------------------------
+// Small helpers (kaal's are private, so this module keeps its own)
+// ---------------------------------------------------------------------------
+
+fn digits() {
+    return "0123456789"
+}
+
+fn is_digit(ch) {
+    return str.index_of(digits(), ch) >= 0
+}
+
+fn digit_value(ch) {
+    return str.index_of(digits(), ch)
+}
+
+// -1 when the text is empty or holds anything but digits.
+fn digits_to_int(text) {
+    if str.len(text) == 0 { return -1 }
+    let value = 0
+    let i = 0
+    while i < str.len(text) {
+        let d = digit_value(str.char_at(text, i))
+        if d < 0 { return -1 }
+        value = value * 10 + d
+        i = i + 1
+    }
+    return value
+}
+
+fn has_int(items, value) {
+    let i = 0
+    while i < len(items) {
+        if items[i] == value { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Insert keeping the array sorted and unique.
+fn add_sorted(items, value) {
+    let out = []
+    let placed = false
+    let i = 0
+    while i < len(items) {
+        let item = items[i]
+        if item == value { return items }
+        if !placed && value < item {
+            out = out + [value]
+            placed = true
+        }
+        out = out + [item]
+        i = i + 1
+    }
+    if !placed { out = out + [value] }
+    return out
+}
+
+// Smallest member >= value, or -1.
+fn first_at_least(items, value) {
+    let i = 0
+    while i < len(items) {
+        if items[i] >= value { return items[i] }
+        i = i + 1
+    }
+    return -1
+}
+
+// Largest member <= value, or -1.
+fn last_at_most(items, value) {
+    let found = -1
+    let i = 0
+    while i < len(items) {
+        if items[i] <= value { found = items[i] }
+        i = i + 1
+    }
+    return found
+}
+
+fn range_error(low, high, value) {
+    let bounds = str.format("{}", low) + "-" + str.format("{}", high)
+    return "out of range " + bounds + ": " + str.format("{}", value)
+}
+
+fn month_names() {
+    return ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+}
+
+fn weekday_names() {
+    return ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+}
+
+fn empty_names() {
+    return []
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+fn field_result(ok, error, values) {
+    return { "ok": ok, "error": error, "values": values }
+}
+
+// A number, or a name looked up in `names` and offset by `base` (JAN => 1,
+// SUN => 0). -1 when neither.
+fn parse_atom(token, names, base) {
+    if str.len(token) == 0 { return -1 }
+    if is_digit(str.char_at(token, 0)) { return digits_to_int(token) }
+    let upper = str.to_upper(token)
+    let i = 0
+    while i < len(names) {
+        if names[i] == upper { return base + i }
+        i = i + 1
+    }
+    return -1
+}
+
+// One comma-separated field. `allow_seven` lets day-of-week say 7 for Sunday,
+// which is folded to 0 after the range is expanded.
+fn parse_field(text, low, high, names, base, allow_seven) {
+    let values = []
+    let parts = str.split(text, ",")
+    let i = 0
+    while i < len(parts) {
+        let part = str.trim(parts[i])
+        if str.len(part) == 0 { return field_result(false, "empty list item", values) }
+
+        let step = 1
+        let body = part
+        let slash = str.index_of(part, "/")
+        if slash >= 0 {
+            body = str.substring(part, 0, slash)
+            let step_text = str.substring(part, slash + 1, str.len(part))
+            step = digits_to_int(step_text)
+            if step <= 0 { return field_result(false, "step is not a number: " + part, values) }
+        }
+
+        let from = 0
+        let to = 0
+        if body == "*" {
+            from = low
+            to = high
+        } else {
+            let dash = str.index_of(body, "-")
+            if dash >= 0 {
+                from = parse_atom(str.substring(body, 0, dash), names, base)
+                to = parse_atom(str.substring(body, dash + 1, str.len(body)), names, base)
+                if from < 0 || to < 0 {
+                    return field_result(false, "not a number or name: " + body, values)
+                }
+            } else {
+                from = parse_atom(body, names, base)
+                if from < 0 { return field_result(false, "not a number or name: " + body, values) }
+                to = from
+                // `5/10` means "from 5 to the maximum, every 10".
+                if slash >= 0 { to = high }
+            }
+        }
+
+        if from < low || from > high {
+            return field_result(false, range_error(low, high, from), values)
+        }
+        if to < low || to > high {
+            return field_result(false, range_error(low, high, to), values)
+        }
+        if from > to { return field_result(false, "range start after range end: " + part, values) }
+
+        let value = from
+        while value <= to {
+            values = add_sorted(values, value)
+            value = value + step
+        }
+        i = i + 1
+    }
+
+    if allow_seven {
+        let folded = []
+        let k = 0
+        while k < len(values) {
+            let value = values[k]
+            if value == 7 { value = 0 }
+            folded = add_sorted(folded, value)
+            k = k + 1
+        }
+        values = folded
+    }
+    return field_result(true, "", values)
+}
+
+// `@daily` and friends, or "" when unknown.
+fn macro_expression(name) {
+    if name == "@hourly" { return "0 * * * *" }
+    if name == "@daily" { return "0 0 * * *" }
+    if name == "@midnight" { return "0 0 * * *" }
+    if name == "@weekly" { return "0 0 * * 0" }
+    if name == "@monthly" { return "0 0 1 * *" }
+    if name == "@yearly" { return "0 0 1 1 *" }
+    if name == "@annually" { return "0 0 1 1 *" }
+    return ""
+}
+
+fn invalid_schedule(message) {
+    let schedule = { "ok": false, "error": message, "text": "" }
+    schedule["minutes"] = []
+    schedule["hours"] = []
+    schedule["days"] = []
+    schedule["months"] = []
+    schedule["weekdays"] = []
+    schedule["dom_any"] = false
+    schedule["dow_any"] = false
+    return schedule
+}
+
+// The five fields as whitespace-separated tokens; [] when the count is wrong.
+fn split_fields(text) {
+    let tokens = []
+    let raw = str.split(text, " ")
+    let i = 0
+    while i < len(raw) {
+        let token = str.trim(raw[i])
+        if str.len(token) > 0 { tokens = tokens + [token] }
+        i = i + 1
+    }
+    return tokens
+}
+
+fn parse_fields(fields, text) {
+    let minutes = parse_field(fields[0], 0, 59, empty_names(), 0, false)
+    if minutes["ok"] == false { return invalid_schedule("minute: " + minutes["error"]) }
+    let hours = parse_field(fields[1], 0, 23, empty_names(), 0, false)
+    if hours["ok"] == false { return invalid_schedule("hour: " + hours["error"]) }
+    let days = parse_field(fields[2], 1, 31, empty_names(), 0, false)
+    if days["ok"] == false { return invalid_schedule("day of month: " + days["error"]) }
+    let months = parse_field(fields[3], 1, 12, month_names(), 1, false)
+    if months["ok"] == false { return invalid_schedule("month: " + months["error"]) }
+    let weekdays = parse_field(fields[4], 0, 7, weekday_names(), 0, true)
+    if weekdays["ok"] == false { return invalid_schedule("day of week: " + weekdays["error"]) }
+
+    let schedule = { "ok": true, "error": "", "text": text }
+    schedule["minutes"] = minutes["values"]
+    schedule["hours"] = hours["values"]
+    schedule["days"] = days["values"]
+    schedule["months"] = months["values"]
+    schedule["weekdays"] = weekdays["values"]
+    schedule["dom_any"] = fields[2] == "*"
+    schedule["dow_any"] = fields[4] == "*"
+    return schedule
+}
+
+// Parse an expression or a macro. Never fails: check `cron_is_valid`.
+pub fn cron_parse(text) {
+    let trimmed = str.trim(text)
+    if str.len(trimmed) == 0 { return invalid_schedule("empty expression") }
+    if str.char_at(trimmed, 0) == "@" {
+        let expanded = macro_expression(str.to_lower(trimmed))
+        if str.len(expanded) == 0 { return invalid_schedule("unknown macro: " + trimmed) }
+        let schedule = parse_fields(split_fields(expanded), trimmed)
+        return schedule
+    }
+    let fields = split_fields(trimmed)
+    if len(fields) != 5 {
+        return invalid_schedule("expected 5 fields, got " + str.format("{}", len(fields)))
+    }
+    return parse_fields(fields, trimmed)
+}
+
+pub fn cron_is_valid(schedule) {
+    return schedule["ok"] == true
+}
+
+pub fn cron_error(schedule) {
+    return schedule["error"]
+}
+
+// The expression as given, so `@daily` stays `@daily` rather than expanding.
+pub fn cron_text(schedule) {
+    return schedule["text"]
+}
+
+// ---------------------------------------------------------------------------
+// Matching
+// ---------------------------------------------------------------------------
+
+// Day of week in cron's numbering: 0 = Sunday .. 6 = Saturday.
+fn cron_weekday(instant) {
+    return kaal.ts_weekday(instant) % 7
+}
+
+fn day_matches(schedule, instant) {
+    let by_day = has_int(schedule["days"], kaal.ts_day(instant))
+    let by_weekday = has_int(schedule["weekdays"], cron_weekday(instant))
+    if schedule["dom_any"] == true && schedule["dow_any"] == true { return true }
+    if schedule["dom_any"] == true { return by_weekday }
+    if schedule["dow_any"] == true { return by_day }
+    // Vixie cron: both restricted means either may match.
+    return by_day || by_weekday
+}
+
+// Does the instant fall on a matching minute? Seconds are ignored, so a match
+// at 09:00 covers 09:00:00 through 09:00:59.
+pub fn cron_matches(schedule, instant) {
+    if !cron_is_valid(schedule) { return false }
+    if !has_int(schedule["months"], kaal.ts_month(instant)) { return false }
+    if !day_matches(schedule, instant) { return false }
+    if !has_int(schedule["hours"], kaal.ts_hour(instant)) { return false }
+    return has_int(schedule["minutes"], kaal.ts_minute(instant))
+}
+
+// ---------------------------------------------------------------------------
+// Occurrences
+//
+// The search jumps by field instead of walking minutes: a disallowed month
+// moves to the first allowed month, a disallowed day to the next midnight, and
+// so on, so "every 15 minutes" and "Feb 29" cost about the same. It stops at a
+// ten-year horizon, which is what makes an impossible expression such as
+// `0 0 30 2 *` return no occurrences instead of looping forever.
+// ---------------------------------------------------------------------------
+
+// Days in a civil month, via kaal (December wraps to the next year).
+fn month_length(year, month) {
+    let y = year
+    let m = month + 1
+    if m > 12 {
+        m = 1
+        y = year + 1
+    }
+    return kaal.ts_day(kaal.ts_from_civil(y, m, 1, 0, 0, 0, 0) - 86400000)
+}
+
+fn next_month_start(year, month) {
+    if month == 12 { return kaal.ts_from_civil(year + 1, 1, 1, 0, 0, 0, 0) }
+    return kaal.ts_from_civil(year, month + 1, 1, 0, 0, 0, 0)
+}
+
+fn floor_div(a, b) {
+    let q = a / b
+    if a % b != 0 {
+        if (a < 0) != (b < 0) { return q - 1 }
+    }
+    return q
+}
+
+// Up to `limit` occurrences strictly after `after`, ascending.
+pub fn cron_occurrences(schedule, after, limit) {
+    let found = []
+    if !cron_is_valid(schedule) { return found }
+    if limit <= 0 { return found }
+    let cursor = floor_div(after, 60000) * 60000 + 60000
+    let horizon = kaal.ts_add_months(after, 120)
+    let jumps = 0
+    while len(found) < limit && cursor < horizon && jumps < 20000 {
+        jumps = jumps + 1
+        let year = kaal.ts_year(cursor)
+        let month = kaal.ts_month(cursor)
+
+        if !has_int(schedule["months"], month) {
+            let next_month = first_at_least(schedule["months"], month + 1)
+            if next_month < 0 {
+                if year >= 9999 { return found }
+                cursor = kaal.ts_from_civil(year + 1, 1, 1, 0, 0, 0, 0)
+            } else {
+                cursor = kaal.ts_from_civil(year, next_month, 1, 0, 0, 0, 0)
+            }
+            continue
+        }
+
+        if !day_matches(schedule, cursor) {
+            // With only day-of-month restricted, a month whose last allowed day
+            // is behind us cannot match at all: skip to the next month. This is
+            // what keeps `0 0 30 2 *` cheap instead of stepping through 3,650
+            // Februaries one day at a time.
+            let length = month_length(year, month)
+            let latest = last_at_most(schedule["days"], length)
+            if schedule["dow_any"] == true && latest < kaal.ts_day(cursor) {
+                cursor = next_month_start(year, month)
+            } else {
+                cursor = kaal.ts_trunc(cursor, 86400000) + 86400000
+            }
+            continue
+        }
+
+        let hour = kaal.ts_hour(cursor)
+        if !has_int(schedule["hours"], hour) {
+            let next_hour = first_at_least(schedule["hours"], hour + 1)
+            if next_hour < 0 {
+                cursor = kaal.ts_trunc(cursor, 86400000) + 86400000
+            } else {
+                cursor = kaal.ts_trunc(cursor, 3600000) + (next_hour - hour) * 3600000
+            }
+            continue
+        }
+
+        let minute = kaal.ts_minute(cursor)
+        let next_minute = first_at_least(schedule["minutes"], minute)
+        if next_minute < 0 {
+            cursor = kaal.ts_trunc(cursor, 3600000) + 3600000
+            continue
+        }
+        cursor = cursor + (next_minute - minute) * 60000
+        found = found + [cursor]
+        cursor = cursor + 60000
+    }
+    return found
+}
+
+// The first occurrence strictly after `after`, as `{ ok, value }`. `ok` is
+// false for an invalid expression or when nothing falls inside the horizon.
+pub fn cron_next(schedule, after) {
+    let found = cron_occurrences(schedule, after, 1)
+    if len(found) == 0 { return { "ok": false, "value": 0 } }
+    return { "ok": true, "value": found[0] }
+}
+
+// Occurrences as fixed-length slots in a kaal timeline, clipped to `end` and
+// merged where they overlap. `end` may be null. A non-positive slot yields [].
+pub fn cron_timeline(schedule, after, end, limit, slot) {
+    let out = []
+    if slot <= 0 { return out }
+    let occurrences = cron_occurrences(schedule, after, limit)
+    let i = 0
+    while i < len(occurrences) {
+        let start = occurrences[i]
+        if end != null && start >= end { return out }
+        let stop = start + slot
+        let clipped = stop
+        if end != null && stop > end { clipped = end }
+        out = kaal.timeline_insert(out, kaal.interval_new(start, clipped))
+        i = i + 1
+    }
+    return out
+}

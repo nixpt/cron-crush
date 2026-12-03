@@ -1,0 +1,15 @@
+[capsule]
+name        = "cron"
+version     = "0.1.0"
+description = "5-field cron expressions for Crush: parse, match, and next occurrences as instants and timelines."
+entry       = "src/cron.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = []
+optional = []
+
+[[dependencies]]
+name = "kaal"
+path = "../kaal-crush"

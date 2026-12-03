@@ -1,0 +1,98 @@
+// examples/cron-cli — a small command line over cron.crush, built with facet
+// and table-crush.
+//
+//   ./run.sh next "0 9 * * 1-5" 2024-01-01T00:00:00Z
+//   ./run.sh list "0 9 * * 1-5" 2024-01-01T00:00:00Z 3
+//   ./run.sh match "*/15 * * * *" 2024-01-01T00:15:00Z
+//   ./run.sh validate "0 25 * * *"
+//   ./run.sh --help
+//
+// Every command takes the instant explicitly, so the CLI needs no clock and
+// therefore no host capability. Instants are RFC 3339; schedules are UTC.
+
+import cron
+import kaal
+import facet { facet_run, facet_fail }
+import table { table_render }
+
+fn weekday_name(weekday) {
+    let names = ["", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    return names[weekday]
+}
+
+fn schedule_of(spec, command, expr) {
+    let schedule = cron.cron_parse(expr)
+    if cron.cron_is_valid(schedule) == false {
+        facet_fail(spec, command + ": invalid cron expression: " + cron.cron_error(schedule))
+    }
+    return schedule
+}
+
+fn instant_of(spec, command, text) {
+    let parsed = kaal.ts_parse_rfc3339(text)
+    if parsed.ok == false { facet_fail(spec, command + ": not an RFC 3339 instant: " + text) }
+    return parsed.value
+}
+
+fn show_next(spec, args) {
+    let schedule = schedule_of(spec, "next", args.expr)
+    let from = instant_of(spec, "next", args.from)
+    let next = cron.cron_next(schedule, from)
+    if next["ok"] == false {
+        io.print("no occurrence")
+        return 0
+    }
+    io.print(kaal.ts_to_rfc3339(next["value"]))
+    return 0
+}
+
+fn show_list(spec, args) {
+    let schedule = schedule_of(spec, "list", args.expr)
+    let from = instant_of(spec, "list", args.from)
+    let runs = cron.cron_occurrences(schedule, from, args.count)
+    let rows = []
+    let i = 0
+    while i < len(runs) {
+        let row = [i + 1, kaal.ts_to_rfc3339(runs[i]), weekday_name(kaal.ts_weekday(runs[i]))]
+        rows.push(row)
+        i = i + 1
+    }
+    io.print(table_render(["#", "instant (UTC)", "weekday"], rows, "ascii"))
+    return 0
+}
+
+fn show_match(spec, args) {
+    let schedule = schedule_of(spec, "match", args.expr)
+    let instant = instant_of(spec, "match", args.instant)
+    if cron.cron_matches(schedule, instant) {
+        io.print("match")
+        return 0
+    }
+    io.print("no match")
+    return 0
+}
+
+fn show_validate(spec, args) {
+    let schedule = cron.cron_parse(args.expr)
+    if cron.cron_is_valid(schedule) {
+        io.print("ok " + cron.cron_text(schedule))
+        return 0
+    }
+    // An invalid expression is a failed check, so leave with a non-zero status
+    // (facet_run returns handler results but main does not pass them on).
+    io.print("invalid " + cron.cron_error(schedule))
+    sys.exit(1)
+}
+
+fn main() {
+    let next_cmd = { name: "next", help: "the first occurrence after an instant", positionals: [{ name: "expr", required: true, help: "0 9 * * 1-5" }, { name: "from", required: true, help: "RFC 3339" }] }
+    let list_cmd = { name: "list", help: "tabulate the next occurrences", positionals: [{ name: "expr", required: true, help: "0 9 * * 1-5" }, { name: "from", required: true, help: "RFC 3339" }, { name: "count", type: "int", required: true }] }
+    let match_cmd = { name: "match", help: "does an instant match the expression", positionals: [{ name: "expr", required: true, help: "*/15 * * * *" }, { name: "instant", required: true, help: "RFC 3339" }] }
+    let validate_cmd = { name: "validate", help: "check an expression and print it as written", positionals: [{ name: "expr", required: true }] }
+
+    let spec = { name: "cron", version: "0.1.0", about: "cron.crush from the command line.", epilog: "Exit status: 0 ok, 1 invalid expression, 2 bad arguments.", subcommands: [next_cmd, list_cmd, match_cmd, validate_cmd] }
+
+    // `match` is a keyword, so its handler key is quoted.
+    let handlers = { next: |args| => show_next(spec, args), list: |args| => show_list(spec, args), "match": |args| => show_match(spec, args), validate: |args| => show_validate(spec, args) }
+    facet_run(spec, handlers)
+}

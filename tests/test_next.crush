@@ -1,0 +1,92 @@
+// Occurrence search: field jumping, week/month/year rollovers, leap days, and
+// the horizon that makes an impossible expression terminate.
+
+import cron
+import kaal
+import lib.support { check_int, check_str, check_next, check_no_next }
+import crush_test { suite_new, suite_test, suite_run }
+
+fn at(y, mo, d, h, mi) {
+    return kaal.ts_from_civil(y, mo, d, h, mi, 0, 0)
+}
+
+fn show(instant) {
+    return kaal.ts_to_rfc3339(instant)
+}
+
+fn main() {
+    let s = suite_new("cron.next", "tests/test_next.crush")
+    suite_test(s, "next", || {
+        let quarter = cron.cron_parse("*/15 * * * *")
+        let runs = cron.cron_occurrences(quarter, at(2024, 1, 1, 0, 0), 3)
+        check_int("quarter count", len(runs), 3)
+        check_str("quarter first", show(runs[0]), "2024-01-01T00:15:00Z")
+        check_str("quarter second", show(runs[1]), "2024-01-01T00:30:00Z")
+        check_str("quarter third", show(runs[2]), "2024-01-01T00:45:00Z")
+
+        // Strictly after: an occurrence equal to `after` is not returned again.
+        let again = cron.cron_occurrences(quarter, at(2024, 1, 1, 0, 15), 1)
+        check_str("strictly after", show(again[0]), "2024-01-01T00:30:00Z")
+        let mid = cron.cron_occurrences(quarter, kaal.ts_from_civil(2024, 1, 1, 0, 14, 59, 999), 1)
+        check_str("mid minute", show(mid[0]), "2024-01-01T00:15:00Z")
+
+        // Weekday rollover: Friday evening jumps over the weekend to Monday.
+        let work = cron.cron_parse("0 9 * * 1-5")
+        let week = cron.cron_occurrences(work, at(2024, 1, 1, 0, 0), 6)
+        check_int("week count", len(week), 6)
+        check_str("monday", show(week[0]), "2024-01-01T09:00:00Z")
+        check_str("friday", show(week[4]), "2024-01-05T09:00:00Z")
+        check_str("next monday", show(week[5]), "2024-01-08T09:00:00Z")
+
+        // Both day fields restricted: the 5th (Friday), the 12th (Friday), then the
+        // 13th (Saturday) by day of month.
+        let either = cron.cron_parse("0 0 13 * 5")
+        let odds = cron.cron_occurrences(either, at(2024, 1, 1, 0, 0), 3)
+        check_str("friday 5th", show(odds[0]), "2024-01-05T00:00:00Z")
+        check_str("friday 12th", show(odds[1]), "2024-01-12T00:00:00Z")
+        check_str("saturday 13th", show(odds[2]), "2024-01-13T00:00:00Z")
+
+        let monthly = cron.cron_parse("0 0 1 * *")
+        let months = cron.cron_occurrences(monthly, at(2024, 1, 15, 12, 0), 2)
+        check_str("february", show(months[0]), "2024-02-01T00:00:00Z")
+        check_str("march", show(months[1]), "2024-03-01T00:00:00Z")
+
+        let yearly = cron.cron_parse("0 0 1 1 *")
+        let years = cron.cron_occurrences(yearly, at(2024, 1, 1, 0, 0), 1)
+        check_str("next year", show(years[0]), "2025-01-01T00:00:00Z")
+
+        // Leap day: the search may skip three years at a time.
+        let leap = cron.cron_parse("0 0 29 2 *")
+        let leaps = cron.cron_occurrences(leap, at(2023, 1, 1, 0, 0), 2)
+        check_int("leap count", len(leaps), 2)
+        check_str("leap 2024", show(leaps[0]), "2024-02-29T00:00:00Z")
+        check_str("leap 2028", show(leaps[1]), "2028-02-29T00:00:00Z")
+
+        // February 30 never happens: the ten-year horizon ends the search.
+        let never = cron.cron_parse("0 0 30 2 *")
+        check_int("impossible", len(cron.cron_occurrences(never, at(2023, 1, 1, 0, 0), 3)), 0)
+        check_no_next("impossible next", cron.cron_next(never, at(2023, 1, 1, 0, 0)))
+
+        let daily = cron.cron_parse("@daily")
+        let tomorrow = cron.cron_occurrences(daily, at(2024, 1, 1, 0, 0), 1)
+        check_str("daily", show(tomorrow[0]), "2024-01-02T00:00:00Z")
+
+        let hourly = cron.cron_parse("@hourly")
+        let hours = cron.cron_occurrences(hourly, at(2024, 1, 1, 10, 30), 2)
+        check_str("hourly first", show(hours[0]), "2024-01-01T11:00:00Z")
+        check_str("hourly second", show(hours[1]), "2024-01-01T12:00:00Z")
+
+        let year_start = at(2024, 1, 1, 0, 0)
+        check_next("next is ok", cron.cron_next(quarter, year_start), at(2024, 1, 1, 0, 15))
+        let invalid = cron.cron_parse("61 * * * *")
+        check_no_next("invalid next", cron.cron_next(invalid, at(2024, 1, 1, 0, 0)))
+        check_int("zero limit", len(cron.cron_occurrences(quarter, at(2024, 1, 1, 0, 0), 0)), 0)
+        let negative_runs = cron.cron_occurrences(quarter, at(2024, 1, 1, 0, 0), -2)
+        check_int("negative limit", len(negative_runs), 0)
+
+        // A start in the past still works: the search is pure arithmetic.
+        let old = cron.cron_occurrences(yearly, at(1970, 6, 1, 0, 0), 1)
+        check_str("from 1970", show(old[0]), "1971-01-01T00:00:00Z")
+    })
+    suite_run(s, "text", "")
+}

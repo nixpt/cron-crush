@@ -1,0 +1,64 @@
+// Seeded property tests: the search's invariants hold for random instants —
+// the next occurrence is after the start, matches, and is the first of the
+// occurrence list; a matching minute is its own next; lists are ascending.
+
+import crush_test { suite_new, suite_prop, suite_run, assert_eq, assert_true }
+import cron
+
+fn expressions() {
+    return ["*/15 * * * *", "0 9 * * 1-5", "0 0 29 2 *", "0 0 13 * 5", "@hourly", "30 3 1,15 * *"]
+}
+
+fn main() {
+    let s = suite_new("cron.property", "tests/test_property.crush")
+    let exprs = expressions()
+
+    suite_prop(s, "next is after the start, matches, and leads the list", 21, 50, |_i| {
+        let which = math.random_int(0, len(exprs) - 1)
+        let from = math.random_int(0, 2000000000000)
+        return [which, from]
+        }, |pick| {
+            let expr_text = exprs[pick[0]]
+            let schedule = cron.cron_parse(expr_text)
+            let from = pick[1]
+            let next = cron.cron_next(schedule, from)
+            assert_true(next["ok"], "has a next: " + expr_text)
+            assert_true(next["value"] > from, "next > from: " + expr_text)
+            assert_true(cron.cron_matches(schedule, next["value"]), "matches: " + expr_text)
+            let runs = cron.cron_occurrences(schedule, from, 3)
+            assert_true(len(runs) > 0, "occurrences found")
+            assert_eq(runs[0], next["value"], "next is the first occurrence")
+            if len(runs) > 1 { assert_true(runs[1] > runs[0], "ascending") }
+    })
+
+    suite_prop(s, "a matching minute is its own next", 33, 40, |_i| {
+        let which = math.random_int(0, len(exprs) - 1)
+        let instant = math.random_int(0, 1500000000000)
+        return [which, instant]
+        }, |pick| {
+            let schedule = cron.cron_parse(exprs[pick[0]])
+            let minute = (pick[1] / 60000) * 60000
+            if cron.cron_matches(schedule, minute) {
+                let before = cron.cron_next(schedule, minute - 1)
+                assert_eq(before["value"], minute, "match is its own next")
+            }
+    })
+
+    suite_prop(s, "occurrences match and are strictly ascending", 44, 40, |_i| {
+        let which = math.random_int(0, len(exprs) - 1)
+        let from = math.random_int(0, 1500000000000)
+        let count = math.random_int(1, 5)
+        return [which, from, count]
+        }, |pick| {
+            let schedule = cron.cron_parse(exprs[pick[0]])
+            let runs = cron.cron_occurrences(schedule, pick[1], pick[2])
+            let i = 0
+            while i < len(runs) {
+                assert_true(cron.cron_matches(schedule, runs[i]), "occurrence matches")
+                if i > 0 { assert_true(runs[i] > runs[i - 1], "ascending") }
+                i = i + 1
+            }
+    })
+
+    suite_run(s, "text", "")
+}

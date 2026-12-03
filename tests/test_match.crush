@@ -1,0 +1,69 @@
+// Matching a single instant, including the day-of-month / day-of-week rule.
+
+import cron
+import kaal
+import lib.support { check_bool, check_false }
+import crush_test { suite_new, suite_test, suite_run }
+
+fn at(y, mo, d, h, mi) {
+    return kaal.ts_from_civil(y, mo, d, h, mi, 0, 0)
+}
+
+fn main() {
+    let s = suite_new("cron.match", "tests/test_match.crush")
+    suite_test(s, "match", || {
+        let any = cron.cron_parse("* * * * *")
+        check_bool("any minute", cron.cron_matches(any, at(2024, 3, 7, 13, 42)))
+        check_bool("any midnight", cron.cron_matches(any, at(2024, 3, 7, 0, 0)))
+
+        let quarter = cron.cron_parse("*/15 * * * *")
+        check_bool("quarter 00", cron.cron_matches(quarter, at(2024, 1, 1, 0, 0)))
+        check_bool("quarter 15", cron.cron_matches(quarter, at(2024, 1, 1, 0, 15)))
+        check_bool("quarter 45", cron.cron_matches(quarter, at(2024, 1, 1, 23, 45)))
+        check_false("quarter 07", cron.cron_matches(quarter, at(2024, 1, 1, 0, 7)))
+
+        // Seconds are ignored: cron is a minute-granularity scheduler.
+        let seconds = kaal.ts_from_civil(2024, 1, 1, 9, 0, 30, 250)
+        check_bool("seconds ignored", cron.cron_matches(cron.cron_parse("0 9 * * *"), seconds))
+
+        let work = cron.cron_parse("0 9 * * 1-5")
+        check_bool("monday 09:00", cron.cron_matches(work, at(2024, 1, 1, 9, 0)))
+        check_false("monday 09:01", cron.cron_matches(work, at(2024, 1, 1, 9, 1)))
+        check_false("sunday 09:00", cron.cron_matches(work, at(2024, 1, 7, 9, 0)))
+        check_false("monday 10:00", cron.cron_matches(work, at(2024, 1, 1, 10, 0)))
+
+        // Both day fields restricted: the 13th OR any Friday (Vixie cron).
+        let thirteenth_or_friday = cron.cron_parse("0 0 13 * 5")
+        check_bool("friday", cron.cron_matches(thirteenth_or_friday, at(2024, 1, 5, 0, 0)))
+        check_bool("13th", cron.cron_matches(thirteenth_or_friday, at(2024, 1, 13, 0, 0)))
+        let saturday_jan6 = at(2024, 1, 6, 0, 0)
+        check_false("saturday the 6th", cron.cron_matches(thirteenth_or_friday, saturday_jan6))
+
+        // One field left at `*`: only the other one counts.
+        let only_dom = cron.cron_parse("0 0 13 * *")
+        check_bool("dom 13", cron.cron_matches(only_dom, at(2024, 1, 13, 0, 0)))
+        check_false("dom 13 not friday", cron.cron_matches(only_dom, at(2024, 1, 12, 0, 0)))
+        let only_dow = cron.cron_parse("0 0 * * 5")
+        check_bool("dow friday", cron.cron_matches(only_dow, at(2024, 1, 12, 0, 0)))
+        check_false("dow not 13th", cron.cron_matches(only_dow, at(2024, 1, 11, 0, 0)))
+
+        let leap = cron.cron_parse("0 0 29 2 *")
+        check_bool("2024-02-29", cron.cron_matches(leap, at(2024, 2, 29, 0, 0)))
+        check_false("2023-02-28", cron.cron_matches(leap, at(2023, 2, 28, 0, 0)))
+        check_false("2024-02-28", cron.cron_matches(leap, at(2024, 2, 28, 0, 0)))
+
+        let sunday_noon = cron.cron_parse("0 12 * * 0")
+        check_bool("sunday 12", cron.cron_matches(sunday_noon, at(2024, 1, 7, 12, 0)))
+        check_false("sunday 11", cron.cron_matches(sunday_noon, at(2024, 1, 7, 11, 0)))
+        let sunday_seven = cron.cron_parse("0 12 * * 7")
+        check_bool("sunday seven", cron.cron_matches(sunday_seven, at(2024, 1, 7, 12, 0)))
+
+        let monthly = cron.cron_parse("0 0 1 * *")
+        check_bool("first of month", cron.cron_matches(monthly, at(2024, 5, 1, 0, 0)))
+        check_false("second of month", cron.cron_matches(monthly, at(2024, 5, 2, 0, 0)))
+
+        let invalid = cron.cron_parse("61 * * * *")
+        check_false("invalid never matches", cron.cron_matches(invalid, at(2024, 1, 1, 0, 0)))
+    })
+    suite_run(s, "text", "")
+}

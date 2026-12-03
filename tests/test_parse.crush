@@ -1,0 +1,112 @@
+// Parsing: every field form, name, macro, and the error for each bad shape.
+
+import cron
+import lib.support { check_int, check_str, check_bool, check_false, check_valid, check_invalid }
+import lib.support { check_error }
+import crush_test { suite_new, suite_test, suite_run }
+
+fn main() {
+    let s = suite_new("cron.parse", "tests/test_parse.crush")
+    suite_test(s, "parse", || {
+        let any = cron.cron_parse("* * * * *")
+        check_valid("any", any)
+        check_int("any minutes", len(any["minutes"]), 60)
+        check_int("any hours", len(any["hours"]), 24)
+        check_int("any days", len(any["days"]), 31)
+        check_int("any months", len(any["months"]), 12)
+        check_int("any weekdays", len(any["weekdays"]), 7)
+        check_bool("any dom", any["dom_any"])
+        check_bool("any dow", any["dow_any"])
+        check_str("any text", cron.cron_text(any), "* * * * *")
+
+        let quarter = cron.cron_parse("*/15 * * * *")
+        check_valid("quarter", quarter)
+        check_int("quarter count", len(quarter["minutes"]), 4)
+        check_int("quarter first", quarter["minutes"][0], 0)
+        check_int("quarter last", quarter["minutes"][3], 45)
+
+        let star_step = cron.cron_parse("5/10 * * * *")
+        check_int("5/10 count", len(star_step["minutes"]), 6)
+        check_int("5/10 first", star_step["minutes"][0], 5)
+        check_int("5/10 last", star_step["minutes"][5], 55)
+
+        let mixed = cron.cron_parse("5,10-12,*/20 * * * *")
+        check_int("mixed count", len(mixed["minutes"]), 7)
+        check_int("mixed third", mixed["minutes"][2], 10)
+        check_int("mixed last", mixed["minutes"][6], 40)
+
+        let work = cron.cron_parse("0 9 * * 1-5")
+        check_int("work minutes", len(work["minutes"]), 1)
+        check_int("work hour", work["hours"][0], 9)
+        check_int("work weekdays", len(work["weekdays"]), 5)
+        check_int("work monday", work["weekdays"][0], 1)
+        check_int("work friday", work["weekdays"][4], 5)
+        check_bool("work dom any", work["dom_any"])
+        check_false("work dow any", work["dow_any"])
+
+        let named = cron.cron_parse("0 0 * jan mon")
+        check_int("name month", named["months"][0], 1)
+        check_int("name weekday", named["weekdays"][0], 1)
+        let upper = cron.cron_parse("0 0 * JAN MON")
+        check_int("upper month", upper["months"][0], 1)
+        let title = cron.cron_parse("0 0 * Jan Mon")
+        check_int("title month", title["months"][0], 1)
+
+        let seven = cron.cron_parse("0 0 * * 7")
+        check_int("seven count", len(seven["weekdays"]), 1)
+        check_int("seven is sunday", seven["weekdays"][0], 0)
+        let zero = cron.cron_parse("0 0 * * 0")
+        check_int("zero is sunday", zero["weekdays"][0], 0)
+        let weekend = cron.cron_parse("0 0 * * 5-7")
+        check_int("weekend count", len(weekend["weekdays"]), 3)
+        check_int("weekend sunday", weekend["weekdays"][0], 0)
+        check_int("weekend saturday", weekend["weekdays"][2], 6)
+
+        let twice = cron.cron_parse("0 0 1,15 * *")
+        check_int("dom count", len(twice["days"]), 2)
+        check_int("dom 15", twice["days"][1], 15)
+
+        let hourly = cron.cron_parse("@hourly")
+        check_valid("hourly", hourly)
+        check_str("hourly text", cron.cron_text(hourly), "@hourly")
+        check_int("hourly minute", hourly["minutes"][0], 0)
+        check_int("hourly hours", len(hourly["hours"]), 24)
+
+        let daily = cron.cron_parse("  @daily ")
+        check_int("daily hour", daily["hours"][0], 0)
+        check_str("daily text", cron.cron_text(daily), "@daily")
+        let midnight = cron.cron_parse("@midnight")
+        check_int("midnight hour", midnight["hours"][0], 0)
+        let weekly = cron.cron_parse("@weekly")
+        check_int("weekly sunday", weekly["weekdays"][0], 0)
+        let monthly = cron.cron_parse("@monthly")
+        check_int("monthly day", monthly["days"][0], 1)
+        let yearly = cron.cron_parse("@yearly")
+        check_int("yearly month", yearly["months"][0], 1)
+        let annually = cron.cron_parse("@annually")
+        check_valid("annually", annually)
+        let loud = cron.cron_parse("@ANNUALLY")
+        check_str("macro case", cron.cron_text(loud), "@ANNUALLY")
+
+        check_error("empty", cron.cron_parse(""), "empty")
+        check_error("four fields", cron.cron_parse("* * * *"), "expected 5 fields")
+        check_error("six fields", cron.cron_parse("* * * * * *"), "expected 5 fields")
+        check_error("minute range", cron.cron_parse("60 * * * *"), "minute")
+        check_error("minute bounds", cron.cron_parse("60 * * * *"), "0-59")
+        check_error("hour range", cron.cron_parse("* 24 * * *"), "hour")
+        check_error("zero step", cron.cron_parse("*/0 * * * *"), "step")
+        check_error("backwards", cron.cron_parse("5-1 * * * *"), "range start")
+        check_error("dom zero", cron.cron_parse("* * 0 * *"), "day of month")
+        check_error("month 13", cron.cron_parse("* * * 13 *"), "month")
+        check_error("dow 8", cron.cron_parse("* * * * 8"), "day of week")
+        check_error("bad name", cron.cron_parse("0 0 * FOO *"), "not a number or name")
+        check_error("bad macro", cron.cron_parse("@weeklyish"), "unknown macro")
+        check_error("empty item", cron.cron_parse("1,,2 * * * *"), "empty list item")
+
+        let bad = cron.cron_parse("60 * * * *")
+        check_invalid("invalid", bad)
+        check_false("invalid flag", bad["ok"])
+        check_str("invalid keeps text empty", cron.cron_text(bad), "")
+    })
+    suite_run(s, "text", "")
+}

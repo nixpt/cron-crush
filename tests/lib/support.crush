@@ -1,0 +1,43 @@
+// Assertions on top of crush-test, in the label-first order the test bodies
+// use. A failure throws; suite_run reports it and exits 1.
+
+import crush_test { assert_eq, assert_true, assert_false, assert_contains }
+
+pub fn check_int(label, got, want) {
+    return assert_eq(got, want, label)
+}
+
+pub fn check_str(label, got, want) {
+    return assert_eq(got, want, label)
+}
+
+pub fn check_bool(label, got) {
+    return assert_true(got, label)
+}
+
+pub fn check_false(label, got) {
+    return assert_false(got, label)
+}
+
+pub fn check_valid(label, schedule) {
+    return assert_true(schedule["ok"] == true, label + ": " + schedule["error"])
+}
+
+pub fn check_invalid(label, schedule) {
+    return assert_true(schedule["ok"] == false, label + ": expected a parse error")
+}
+
+// The error text of an invalid schedule mentions `needle`.
+pub fn check_error(label, schedule, needle) {
+    assert_true(schedule["ok"] == false, label + ": expected a parse error")
+    return assert_contains(schedule["error"], needle, label)
+}
+
+pub fn check_next(label, result, want) {
+    assert_true(result["ok"] == true, label + ": expected an occurrence")
+    return assert_eq(result["value"], want, label)
+}
+
+pub fn check_no_next(label, result) {
+    return assert_false(result["ok"] == true, label + ": expected no occurrence")
+}

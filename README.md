@@ -159,3 +159,8 @@ cd examples/cron-cli
 `run.sh` puts `../kaal-crush/src`, `../table-crush/src` and the facet checkout
 on the import path (`FACET_DIR=` picks another facet). Exit status: 0 ok, 1
 invalid expression, 2 bad arguments.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE) at
+your option.

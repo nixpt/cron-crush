@@ -12,4 +12,5 @@ optional = []
 
 [[dependencies]]
 name = "kaal"
-path = "../kaal-crush"
+git  = "https://github.com/nixpt/kaal-crush"
+tag  = "v0.1.0"
